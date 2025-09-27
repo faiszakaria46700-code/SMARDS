@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Dashboard Monitoring Panel — Suhu / Humd / Kebakaran</title>
+
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+  <!-- Firebase (compat untuk implementasi lebih mudah) -->
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-database-compat.js"></script>
+
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Monitoring Panel Adaptive Defense Scheme</h1>
+      <div id="connStatus" class="chip">Menghubungkan...</div>
+    </header>
+
+    <main class="grid">
+      <section class="left-col">
+        <div class="metric card">
+          <div class="metric-title">Realtime</div>
+          <div class="metric-values">
+            <div class="gauge-wrap">
+              <canvas id="gaugeTemp" width="220" height="220"></canvas>
+              <div class="gauge-label">Suhu (°C)</div>
+            </div>
+            <div class="gauge-wrap">
+              <canvas id="gaugeHum" width="220" height="220"></canvas>
+              <div class="gauge-label">Kelembapan (%)</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card statuses">
+          <div class="status-item">
+            <div class="status-title">Status MQ (Asap)</div>
+            <div id="statusMQ" class="status-value normal">-</div>
+          </div>
+          <div class="status-item">
+            <div class="status-title">Status Flame (Api)</div>
+            <div id="statusFL" class="status-value normal">-</div>
+          </div>
+          <div class="status-item">
+            <div class="status-title">Tekanan (hPa)</div>
+            <div id="pressVal" class="status-value">-</div>
+          </div>
+        </div>
+
+        <div class="card small-charts">
+          <div class="small-title">Rangkuman</div>
+          <div class="small-grid">
+            <div class="small-box">
+              <div class="sb-title">Terakhir Update</div>
+              <div id="lastSeen" class="sb-val">-</div>
+            </div>
+            <div class="small-box">
+              <div class="sb-title">Samples (hari ini)</div>
+              <div id="countToday" class="sb-val">0</div>
+            </div>
+            <div class="small-box">
+              <div class="sb-title">Avg Hari ini (°C)</div>
+              <div id="avgTodayTemp" class="sb-val">-</div>
+            </div>
+            <div class="small-box">
+              <div class="sb-title">Avg Hari ini (%)</div>
+              <div id="avgTodayHum" class="sb-val">-</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="right-col">
+        <div class="card chart-card">
+          <div class="card-title">Kurva Realtime (max 25 sampel, update tiap 30s)</div>
+          <canvas id="lineChart" height="160"></canvas>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-title">Rata-rata Harian (30 hari terakhir)</div>
+          <canvas id="monthlyChart" height="140"></canvas>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <small>Dashboard — Firebase RTDB • Auto-logger setiap 30s • Max 25 sampel realtime</small>
+    </footer>
+  </div>
+
+<script>
+/*
+  Config Firebase (gunakan data yang Anda berikan)
+  - URL = https://dht22-83877-default-rtdb.firebaseio.com/
+  - Web Api Key = AIzaSyD5NVG6e-9t6AUDVzfsLqmumlMHZxztn2s
+  - Authentication = Anonymous
+*/
+const firebaseConfig = {
+  apiKey: "AIzaSyD5NVG6e-9t6AUDVzfsLqmumlMHZxztn2s",
+  authDomain: "dht22-83877.firebaseapp.com",
+  databaseURL: "https://dht22-83877-default-rtdb.firebaseio.com",
+  projectId: "dht22-83877"
+};
+
+firebase.initializeApp(firebaseConfig);
+
+// sign in anonymously
+firebase.auth().signInAnonymously()
+  .then(() => {
+    document.getElementById('connStatus').innerText = "Terhubung (anon)";
+    document.getElementById('connStatus').classList.add('ok');
+  })
+  .catch(err => {
+    console.error("Auth fail:", err);
+    document.getElementById('connStatus').innerText = "Auth error";
+    document.getElementById('connStatus').classList.add('err');
+  });
+
+const db = firebase.database();
+
+// Charts init
+const maxSamples = 25;
+let timestamps = [];
+let tempData = [];
+let humData = [];
+
+// Gauge style using doughnut charts
+const gaugeTempCtx = document.getElementById('gaugeTemp').getContext('2d');
+const gaugeHumCtx = document.getElementById('gaugeHum').getContext('2d');
+
+function makeGauge(ctx, label, max, color) {
+  return new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: [label, 'sisa'],
+      datasets: [{
+        data: [0, max],
+        borderWidth: 0,
+        cutout: '75%',
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: {display: false},
+        tooltip: {enabled: false},
+        title: {display: false}
+      },
+      elements: {
+        arc: { backgroundColor: [color, '#e9edf0'] }
+      }
+    }
+  });
+}
+
+const gaugeTemp = makeGauge(gaugeTempCtx, '°C', 60, '#ff6b6b'); // asumsi max 60°C
+const gaugeHum  = makeGauge(gaugeHumCtx, '%', 100, '#4ecdc4');
+
+function updateGauge(g, value, max) {
+  g.data.datasets[0].data[0] = value;
+  g.data.datasets[0].data[1] = Math.max(0, max - value);
+  g.update();
+}
+
+// Line chart realtime
+const lineCtx = document.getElementById('lineChart').getContext('2d');
+const lineChart = new Chart(lineCtx, {
+  type: 'line',
+  data: {
+    labels: timestamps,
+    datasets: [
+      { label: 'Suhu (°C)', data: tempData, tension: 0.35, borderWidth: 2, yAxisID: 'y1', pointRadius: 2, borderColor: '#ff6b6b', fill: false },
+      { label: 'Kelembapan (%)', data: humData, tension: 0.35, borderWidth: 2, yAxisID: 'y2', pointRadius: 2, borderColor: '#4ecdc4', fill: false }
+    ]
+  },
+  options: {
+    scales: {
+      x: { display: true },
+      y1: { type: 'linear', position: 'left', title: {display:true, text:'°C'} },
+      y2: { type: 'linear', position: 'right', title: {display:true, text:'%'}, grid: { drawOnChartArea: false } }
+    },
+    plugins: { legend: { position: 'top' } },
+    animation: { duration: 300 }
+  }
+});
+
+// Monthly chart (daily averages)
+const monthlyCtx = document.getElementById('monthlyChart').getContext('2d');
+const monthlyChart = new Chart(monthlyCtx, {
+  type: 'bar',
+  data: { labels: [], datasets: [
+    { label: 'Avg Suhu (°C)', data: [], backgroundColor: '#ff9f9f' },
+    { label: 'Avg Hum (%)', data: [], backgroundColor: '#8fe8d6' }
+  ] },
+  options: {
+    responsive: true,
+    plugins: { legend: { position: 'top' } },
+    scales: { x: { stacked: true }, y: { beginAtZero: true } }
+  }
+});
+
+// Utility: format time
+function fmtTime(ts) {
+  const d = new Date(ts);
+  return d.toLocaleTimeString();
+}
+
+// Read latest DHT node and update UI
+async function fetchAndUpdate() {
+  try {
+    const snap = await db.ref('/DHT').once('value');
+    const d = snap.val();
+    if (!d) return;
+
+    const suhu = parseInt(d.SUHU ?? d.suhu ?? 0);
+    const kelembapan = parseInt(d.KELEMBAPAN ?? d.kelembapan ?? 0);
+    const tekanan = parseInt(d.TEKANAN ?? d.tekanan ?? d.TEKANAN ?? 0);
+    const statusMQ = (d.STATUSMQ ?? d.statusmq ?? 'AMAN');
+    const statusFL = (d.STATUSFLAME ?? d.statusflame ?? 'AMAN');
+
+    // update gauges
+    updateGauge(gaugeTemp, suhu, 60);
+    updateGauge(gaugeHum, kelembapan, 100);
+
+    // update status boxes
+    const mqEl = document.getElementById('statusMQ');
+    const flEl = document.getElementById('statusFL');
+    const pressEl = document.getElementById('pressVal');
+    mqEl.innerText = statusMQ;
+    flEl.innerText = statusFL;
+    pressEl.innerText = tekanan + ' hPa';
+    mqEl.className = 'status-value ' + (statusMQ === 'WARNING' ? 'warning' : 'normal');
+    flEl.className = 'status-value ' + (statusFL === 'WARNING' ? 'warning' : 'normal');
+
+    // update last seen
+    const now = Date.now();
+    document.getElementById('lastSeen').innerText = new Date(now).toLocaleString();
+
+    // append to realtime arrays (maxSamples)
+    timestamps.push(fmtTime(now));
+    tempData.push(suhu);
+    humData.push(kelembapan);
+    if (timestamps.length > maxSamples) {
+      timestamps.shift(); tempData.shift(); humData.shift();
+    }
+    lineChart.update();
+
+    // update small boxes counts & daily avg from DB
+    await logSampleAndComputeDailyAvg(suhu, kelembapan, tekanan, statusMQ, statusFL, now);
+    await refreshTodaySummary();
+
+  } catch (err) {
+    console.error("Fetch error:", err);
+  }
+}
+
+// Log sample to /logs/YYYY-MM-DD/<ts> and compute daily avg -> save to /daily_avg/YYYY-MM-DD
+async function logSampleAndComputeDailyAvg(suhu, kelembapan, tekanan, statusMQ, statusFL, ts) {
+  try {
+    const d = new Date(ts);
+    const dateKey = d.toISOString().slice(0,10); // YYYY-MM-DD
+    const sampleRef = db.ref(`/logs/${dateKey}/${ts}`);
+    const payload = { suhu, kelembapan, tekanan, statusMQ, statusFL, ts };
+    await sampleRef.set(payload);
+
+    // recompute daily avg (read all samples for the day)
+    const daySnap = await db.ref(`/logs/${dateKey}`).once('value');
+    const samplesObj = daySnap.val() || {};
+    let sumT = 0, sumH = 0, count = 0;
+    for (const k in samplesObj) {
+      const s = samplesObj[k];
+      if (s && typeof s.suhu === 'number') {
+        sumT += Number(s.suhu);
+        sumH += Number(s.kelembapan);
+        count++;
+      }
+    }
+    if (count > 0) {
+      const avgT = +(sumT / count).toFixed(2);
+      const avgH = +(sumH / count).toFixed(2);
+      await db.ref(`/daily_avg/${dateKey}`).set({ avgSuhu: avgT, avgHum: avgH, count });
+    }
+  } catch (err) {
+    console.error("Log/avg error:", err);
+  }
+}
+
+// Refresh today's summary (counts, averages)
+async function refreshTodaySummary() {
+  const today = new Date().toISOString().slice(0,10);
+  const daySnap = await db.ref(`/daily_avg/${today}`).once('value');
+  const d = daySnap.val();
+  if (d) {
+    document.getElementById('countToday').innerText = d.count || 0;
+    document.getElementById('avgTodayTemp').innerText = (d.avgSuhu ?? '-');
+    document.getElementById('avgTodayHum').innerText = (d.avgHum ?? '-');
+  } else {
+    // fallback: try counting logs
+    const logsSnap = await db.ref(`/logs/${today}`).once('value');
+    const logs = logsSnap.val() || {};
+    const count = Object.keys(logs).length;
+    document.getElementById('countToday').innerText = count;
+    document.getElementById('avgTodayTemp').innerText = '-';
+    document.getElementById('avgTodayHum').innerText = '-';
+  }
+}
+
+// Load monthly daily_avg (last 30 days)
+async function loadMonthly() {
+  try {
+    const now = new Date();
+    const labels = [];
+    const temps = [];
+    const hums = [];
+    for (let i=29;i>=0;i--) {
+      const d = new Date(now);
+      d.setDate(now.getDate() - i);
+      const key = d.toISOString().slice(0,10);
+      labels.push(key.slice(5)); // MM-DD
+    }
+
+    // fetch all daily_avg once
+    const snap = await db.ref('/daily_avg').once('value');
+    const all = snap.val() || {};
+    for (let i=0;i<labels.length;i++) {
+      const fullKey = (new Date().toISOString().slice(0,10)); // dummy
+      // reconstruct date for index
+      const d = new Date();
+      d.setDate(d.getDate() - (29 - i));
+      const key = d.toISOString().slice(0,10);
+      const row = all[key];
+      if (row) {
+        temps.push(row.avgSuhu);
+        hums.push(row.avgHum);
+      } else {
+        temps.push(null);
+        hums.push(null);
+      }
+    }
+    monthlyChart.data.labels = labels;
+    monthlyChart.data.datasets[0].data = temps;
+    monthlyChart.data.datasets[1].data = hums;
+    monthlyChart.update();
+  } catch (err) {
+    console.error("Monthly load error:", err);
+  }
+}
+
+// initial fetch + interval
+fetchAndUpdate();
+loadMonthly();
+setInterval(async () => {
+  await fetchAndUpdate();
+  await loadMonthly();
+}, 30000); // 30s
+
+</script>
+</body>
+</html>
